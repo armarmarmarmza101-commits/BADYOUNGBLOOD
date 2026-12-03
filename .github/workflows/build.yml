@@ -1,0 +1,28 @@
+name: Build FishingBot exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install packages
+        run: pip install mss opencv-python numpy pydirectinput keyboard pillow pyinstaller
+
+      - name: Build exe
+        run: pyinstaller --onefile --noconsole --uac-admin --name FishingBot fishing_bot_gui.py
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: FishingBot
+          path: dist/FishingBot.exe
