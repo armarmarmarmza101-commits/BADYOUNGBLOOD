@@ -33,14 +33,26 @@ ORANGE_LO, ORANGE_HI = (5, 150, 170), (22, 255, 255)   # ปลา
 GREEN_LO, GREEN_HI = (45, 100, 120), (80, 255, 255)    # แถบเขียว
 MIN_FISH_AREA, MIN_GREEN_AREA = 12, 150
 
-DEFAULTS = {"roi": None, "deadzone": 4.0, "kd": 6.0, "hz": 120}
+DEFAULTS = {"roi": None, "deadzone": 2.0, "kd": 8.0, "hz": 120}
 
 
 # ---------------------------------------------------------------- ตรวจจับภาพ
-def biggest_blob(mask, min_area):
+def biggest_blob(mask, min_area, max_area=None, skip_side_touch=False):
+    """คืน bounding box ของก้อนสีที่ใหญ่สุดที่ผ่านเงื่อนไข
+    skip_side_touch: ข้ามก้อนที่ติดขอบซ้าย/ขวาของกรอบ (เช่น ขอบหลอดสีส้มทอง)"""
+    h, w = mask.shape
     cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cnts = [c for c in cnts if cv2.contourArea(c) >= min_area]
-    return cv2.boundingRect(max(cnts, key=cv2.contourArea)) if cnts else None
+    best, best_a = None, 0
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if a < min_area or (max_area and a > max_area):
+            continue
+        x, y, bw, bh = cv2.boundingRect(c)
+        if skip_side_touch and (x <= 1 or x + bw >= w - 1):
+            continue
+        if a > best_a:
+            best, best_a = (x, y, bw, bh), a
+    return best
 
 
 def detect(frame):
@@ -51,7 +63,8 @@ def detect(frame):
     green_m = cv2.inRange(hsv, GREEN_LO, GREEN_HI) | fish_m
     green_m = cv2.morphologyEx(green_m, cv2.MORPH_CLOSE, np.ones((9, 3), np.uint8))
     green_m = cv2.morphologyEx(green_m, cv2.MORPH_OPEN, k)
-    return biggest_blob(fish_m, MIN_FISH_AREA), biggest_blob(green_m, MIN_GREEN_AREA)
+    return (biggest_blob(fish_m, MIN_FISH_AREA, 600, skip_side_touch=True),
+            biggest_blob(green_m, MIN_GREEN_AREA))
 
 
 # ---------------------------------------------------------------- โปรแกรมหลัก
@@ -221,6 +234,7 @@ class App:
 
     def _worker(self):
         prev_center, prev_t = None, 0.0
+        last_fish_y, last_fish_t = None, 0.0
         was_enabled = False
         with mss.mss() as sct:
             while self.alive:
@@ -248,8 +262,15 @@ class App:
                 fish, green = detect(frame)
 
                 if self.enabled:
+                    fh = frame.shape[0]
+                    if fish:
+                        last_fish_y, last_fish_t = fish[1] + fish[3] / 2, time.time()
+                    elif green and last_fish_y is not None and time.time() - last_fish_t < 0.6:
+                        # ปลาหลุดกรอบชั่วคราว (มักอยู่สุดขอบบน/ล่าง) -> ถือว่าอยู่ขอบฝั่งที่เห็นล่าสุด
+                        fish = (0, 0, 0, 0)
+                        last_fish_y = 0 if last_fish_y < fh / 2 else fh
                     if fish and green:
-                        fish_y = fish[1] + fish[3] / 2
+                        fish_y = last_fish_y
                         bar_c = green[1] + green[3] / 2
                         now = time.time()
                         vel = 0.0
@@ -258,7 +279,8 @@ class App:
                         prev_center, prev_t = bar_c, now
 
                         # error > 0 = ปลาอยู่สูงกว่ากลางแถบ -> กด Space ดันแถบขึ้น
-                        u = (bar_c - fish_y) - self.cfg["kd"] * (vel / hz)
+                        # ทำนายตำแหน่งแถบล่วงหน้า (แถบกำลังขึ้น vel<0 -> ลดแรงดัน กันพุ่งเกิน)
+                        u = (bar_c - fish_y) + self.cfg["kd"] * (vel / hz)
                         dz = self.cfg["deadzone"]
                         if u > dz:
                             self._hold(True)
