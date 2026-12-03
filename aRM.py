@@ -1,0 +1,556 @@
+"""
+FiveM Auto Fishing v2
+- ตรวจจับ "รูปไอคอนปลา" ด้วย template matching (ไม่ล็อคสีปลา)
+- วงรอบเร็วและนิ่งขึ้น (ตั้ง timer 1ms + รอแบบแม่นยำ) ลดอาการตามไม่ทันบนเครื่องช้า
+- ทำนายตำแหน่งแถบล่วงหน้าเป็น "มิลลิวินาที" ไม่ผูกกับความเร็วเครื่อง
+
+ปุ่มลัด: F6 = เริ่ม/หยุด, F7 = หยุดฉุกเฉิน
+"""
+import base64, collections, ctypes, json, os, sys, threading, time
+import tkinter as tk
+from tkinter import ttk
+
+import cv2
+import keyboard
+import mss
+import numpy as np
+import pydirectinput
+from PIL import Image, ImageTk
+
+try:  # พิกัดหน้าจอตรงกับพิกเซลจริงเมื่อใช้ Windows scaling
+    ctypes.windll.shcore.SetProcessDpiAwareness(2)
+except Exception:
+    pass
+try:  # ทำให้ time.sleep แม่นระดับ ~1ms (ค่าปกติของ Windows คือ ~15ms ซึ่งทำให้เครื่องที่ไม่มีโปรแกรมอื่นตั้งไว้ช้ากว่าเครื่องคุณ)
+    ctypes.windll.winmm.timeBeginPeriod(1)
+except Exception:
+    pass
+try:  # เพิ่มลำดับความสำคัญของโปรเซสเล็กน้อย (ABOVE_NORMAL)
+    ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00008000)
+except Exception:
+    pass
+
+pydirectinput.PAUSE = 0
+pydirectinput.FAILSAFE = False
+
+BASE = os.path.dirname(sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__))
+CONFIG = os.path.join(BASE, "fishing_config.json")
+TEMPLATE_PATH = os.path.join(BASE, "fish_template.png")
+
+# รูปปลาเริ่มต้น (ตัดจากหน้าจอ 1080p) - ถ้าเครื่องไหนจับไม่ติด ให้กดปุ่ม "เก็บรูปไอคอนปลา"
+DEFAULT_FISH_B64 = "iVBORw0KGgoAAAANSUhEUgAAABUAAAAPCAIAAACEOBM8AAACw0lEQVQoFW3By29UZRjA4d/7ndsMc2amHXuhg6kiaGNFY1qdIkgaxQRdMJ1pCQsTr9GN/5G6NC6MSxdujCZGlkZ0gQQpGpnWFjp0Ovdz+16pgUQTn0dONzdAQEFAQUBBQEFAQUBBQEFAQUBBQOV085LwPxR8owUHERLLOCNVARQEEDlSqogYWWlsCA8oCA8EYk8U7HOTBGL3xnqrJ7+OfEBBIHxk7qXVN8b4cqa54Qqx5d+Knj6di89VzVMzeXFMOk42d/qf7xRi5V7EfUsX3vrwwgvXO1ZeXW8eD6KtJOhnkiggM4EuTWSrVa+Qc4Mw7/i+WtvtDtvd8fbAfrNNOzGnXv/g3PJie5jJaxvN9yb39rziLz13OzK+kUvzOjc7+eTCowiHFE1Gg263F9Efpu3W7vdtb6u6urh0NkpVzjYaF6eil48yyOT6vp3OmeVnq7nqcVyf+1RBdf+va7/d/vpGSm6i/ljv3p3hp628HHveeHlZWVsvOfZ8ZfzKvBcPIq9Snj02ZcpHUeWQ1TjSduvmbvfjK+1SMXzzlBtivvxDf9gPAKnVmwhlY89PxUv50cmFGfFyiEFBsyTJiIdisxt3R63OOAxMJefOh+5nm863nRyKrKyt849pL/1o9mDhiRJqUVQVtXc7WZD3jShpmvdQUKt3uuknf4Y3Iw+QWr0BgupimL4905ua9ALXqKKqKMOxtbmCCYLxQa/kJKoMk+zKrvlivwyIcaVWbwJFx74/Hz1TMa2d3nTZ8wwOh1Q1TdVaFZFESTN+6sh3/eJ27ABuEEqt3hA4MxG/c4KDzFzdGkUpJ8Os4qpBBVVLBqmVzaHZTd2fR/lW7PCQ1OqNQPTducHjFf+r23q150eW5UI07aSBsb5gVSM1fSu/x8GtyOO/5MWLa0dEL1cOrmXhjx3HIgoCCgJGsIqCgIKAgoCCgMLfJ0NUWD3TNcwAAAAASUVORK5CYII="
+
+ACQ_THR = 0.45      # คะแนนขั้นต่ำตอนค้นหาทั้งกรอบ
+TRACK_THR = 0.38    # คะแนนขั้นต่ำตอนตามต่อเนื่อง (ค้นเฉพาะใกล้ตำแหน่งเดิม)
+SCALES = [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.35, 1.5, 1.7, 2.0]
+MIN_GREEN_AREA = 150
+
+DEFAULTS = {"roi": None, "deadzone": 2.0, "look": 60.0, "hz": 120}
+
+
+# ---------------------------------------------------------------- เครื่องมือเวลา
+def precise_sleep(sec):
+    end = time.perf_counter() + sec
+    while True:
+        rem = end - time.perf_counter()
+        if rem <= 0:
+            return
+        if rem > 0.003:
+            time.sleep(rem - 0.002)
+        else:
+            time.sleep(0)
+
+
+# ---------------------------------------------------------------- ตรวจจับปลาด้วยรูปไอคอน
+def load_default_template():
+    data = np.frombuffer(base64.b64decode(DEFAULT_FISH_B64), np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def load_saved_template():
+    try:
+        if os.path.exists(TEMPLATE_PATH):
+            img = cv2.imdecode(np.fromfile(TEMPLATE_PATH, np.uint8), cv2.IMREAD_COLOR)
+            if img is not None and img.shape[0] >= 6 and img.shape[1] >= 6:
+                return img
+    except Exception:
+        pass
+    return None
+
+
+class FishTracker:
+    def __init__(self, tpl):
+        self.tpl = tpl
+        self.cache = {}
+        self.scale = None
+        self.last = None        # (center_y, time)
+        self.last_full = -1.0
+
+    def _scaled(self, s):
+        t = self.cache.get(s)
+        if t is None:
+            th, tw = self.tpl.shape[:2]
+            nw, nh = max(3, int(round(tw * s))), max(3, int(round(th * s)))
+            t = cv2.resize(self.tpl, (nw, nh),
+                           interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
+            self.cache[s] = t
+        return t
+
+    @staticmethod
+    def _score(img, t):
+        if t.shape[0] > img.shape[0] or t.shape[1] > img.shape[1]:
+            return -1.0, (0, 0)
+        r = cv2.matchTemplate(img, t, cv2.TM_CCOEFF_NORMED)
+        r = np.nan_to_num(r, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _, mx, _, loc = cv2.minMaxLoc(r)
+        return float(mx), loc
+
+    def find(self, frame, now):
+        """คืน (x, y, w, h, score) ของไอคอนปลาในเฟรม หรือ None"""
+        h = frame.shape[0]
+        # 1) ตามต่อเนื่อง: ค้นเฉพาะแถบแคบรอบตำแหน่งเดิม ที่สเกลเดิม (เร็วมาก)
+        if self.scale is not None and self.last is not None and now - self.last[1] < 0.5:
+            t = self._scaled(self.scale)
+            y0 = max(0, int(self.last[0] - 70 - t.shape[0] / 2))
+            y1 = min(h, int(self.last[0] + 70 + t.shape[0] / 2))
+            sc, loc = self._score(frame[y0:y1], t)
+            if sc >= TRACK_THR:
+                x, y = loc[0], loc[1] + y0
+                self.last = (y + t.shape[0] / 2, now)
+                return (x, y, t.shape[1], t.shape[0], sc)
+        # 2) ค้นทั้งกรอบทุกสเกล (จำกัดความถี่เพื่อไม่ให้เครื่องช้าหน่วง)
+        if now - self.last_full < 0.1:
+            return None
+        self.last_full = now
+        best = (-1.0, None, None)
+        for s in SCALES:
+            t = self._scaled(s)
+            sc, loc = self._score(frame, t)
+            if sc > best[0]:
+                best = (sc, loc, s)
+        if best[0] >= ACQ_THR:
+            sc, loc, s = best
+            t = self._scaled(s)
+            self.scale = s
+            self.last = (loc[1] + t.shape[0] / 2, now)
+            return (loc[0], loc[1], t.shape[1], t.shape[0], sc)
+        self.last = None
+        return None
+
+
+def extract_fish(frame, x, y):
+    """ตัดรูปปลารอบจุดที่คลิก (ใช้สีช่วยแค่ตอนตัดรูป ไม่ได้ใช้ตอนตรวจจับ)"""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, (3, 110, 120), (25, 255, 255))
+    m[:, :2] = 0
+    m[:, -2:] = 0       # ตัดขอบซ้าย/ขวา กันขอบทองของหลอดไปรวมกับตัวปลา
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))   # ปิดรูเล็กๆ ไม่ขยายออกนอกตัวปลา
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m)
+    H, W = m.shape
+    # หาพิกเซลสีส้มที่ใกล้จุดคลิกที่สุด (ภายใน 10px) แล้วใช้ก้อนที่มันอยู่
+    R = 10
+    ys, xs = np.nonzero(labels[max(0, y - R):y + R + 1, max(0, x - R):x + R + 1])
+    if len(ys) == 0:
+        return None
+    ys, xs = ys + max(0, y - R), xs + max(0, x - R)
+    i = int(np.argmin((ys - y) ** 2 + (xs - x) ** 2))
+    lab = labels[ys[i], xs[i]]
+    x0, y0, w, h, a = stats[lab]
+    if a < 25 or h > 80 or h > 0.3 * H:     # ไม่ใช่ปลา (เช่น ติดขอบหลอด)
+        return None
+    crop = frame[y0:y0 + h, x0:x0 + w]
+    return crop.copy() if crop.shape[0] >= 6 and crop.shape[1] >= 6 else None
+
+
+# ---------------------------------------------------------------- ตรวจจับแถบเขียว
+def biggest_box(mask, min_area):
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best, best_a = None, 0
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if a >= min_area and a > best_a:
+            best, best_a = cv2.boundingRect(c), a
+    return best
+
+
+def detect_bar(frame, fish_box=None):
+    """แถบเขียว = พิกเซลที่ช่องเขียวเด่นกว่าแดง/น้ำเงินชัดเจน (ทนต่อการเพี้ยนของเฉดสี)"""
+    b, g, r = cv2.split(frame)
+    g16 = g.astype(np.int16)
+    m = ((g16 - r.astype(np.int16) > 25) & (g16 - b.astype(np.int16) > 14) & (g > 100))
+    m = m.astype(np.uint8) * 255
+    if fish_box is not None:           # ปลาทับแถบ -> เติมรูให้แถบต่อกัน
+        x, y, w, h = [int(v) for v in fish_box[:4]]
+        sub = m[y:y + h, x:x + w]
+        if sub.size and np.count_nonzero(sub) > 0.15 * sub.size:
+            m[y:y + h, x:x + w] = 255
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((15, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    return biggest_box(m, MIN_GREEN_AREA)
+
+
+# ---------------------------------------------------------------- โปรแกรมหลัก
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("FiveM Auto Fishing v2")
+        root.resizable(False, False)
+
+        self.cfg = dict(DEFAULTS)
+        if os.path.exists(CONFIG):
+            try:
+                self.cfg.update(json.load(open(CONFIG, encoding="utf-8")))
+            except Exception:
+                pass
+
+        self.enabled = False
+        self.alive = True
+        self.holding = False
+        self.latest = None
+        self.status = "รอเลือกพื้นที่"
+        self.fps = 0
+        self.preview_on = True
+        self.show_preview = tk.BooleanVar(value=True)
+        self.show_preview.trace_add("write", lambda *a: setattr(self, "preview_on", self.show_preview.get()))
+
+        self.own_template = load_saved_template()
+        self.tracker = FishTracker(self.own_template if self.own_template is not None
+                                   else load_default_template())
+
+        self._build_ui()
+        threading.Thread(target=self._worker, daemon=True).start()
+
+        keyboard.add_hotkey("F6", self.toggle)
+        keyboard.add_hotkey("F7", self.force_stop)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._poll()
+
+    # ---------- UI
+    def _build_ui(self):
+        pad = {"padx": 10, "pady": 4}
+        f = ttk.Frame(self.root, padding=8)
+        f.grid()
+
+        self.roi_lbl = ttk.Label(f, text="")
+        self.roi_lbl.grid(row=0, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Button(f, text="1) เลือกพื้นที่หลอดตกปลา", command=self.select_roi).grid(
+            row=1, column=0, columnspan=2, sticky="ew", **pad)
+
+        self.tpl_lbl = ttk.Label(f, text="")
+        self.tpl_lbl.grid(row=2, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Button(f, text="2) เก็บรูปไอคอนปลา (คลิกที่ตัวปลา)", command=self.capture_template).grid(
+            row=3, column=0, sticky="ew", padx=10, pady=2)
+        ttk.Button(f, text="ใช้รูปเริ่มต้น", command=self.reset_template).grid(
+            row=3, column=1, sticky="ew", padx=10, pady=2)
+
+        self.start_btn = ttk.Button(f, text="▶ เริ่ม (F6)", command=self.toggle)
+        self.start_btn.grid(row=4, column=0, columnspan=2, sticky="ew", **pad)
+
+        self.status_lbl = ttk.Label(f, text="", font=("Segoe UI", 10, "bold"), wraplength=330)
+        self.status_lbl.grid(row=5, column=0, columnspan=2, sticky="w", **pad)
+
+        self._slider(f, 6, "ช่วงนิ่ง (Deadzone px)", "deadzone", 0, 20, 0.5)
+        self._slider(f, 8, "มองล่วงหน้า (ms)", "look", 0, 200, 5)
+        self._slider(f, 10, "ความถี่อ่านภาพ (Hz)", "hz", 30, 240, 10)
+
+        ttk.Checkbutton(f, text="แสดงตัวอย่างภาพตรวจจับ", variable=self.show_preview).grid(
+            row=12, column=0, columnspan=2, sticky="w", **pad)
+        self.preview = ttk.Label(f)
+        self.preview.grid(row=13, column=0, columnspan=2, **pad)
+        ttk.Label(f, text="F6 เริ่ม/หยุด   F7 หยุดฉุกเฉิน", foreground="gray").grid(
+            row=14, column=0, columnspan=2, **pad)
+        self._refresh_labels()
+
+    def _slider(self, parent, row, text, key, lo, hi, step):
+        ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", padx=10)
+        val = ttk.Label(parent, text=f"{self.cfg[key]:g}", width=5)
+        val.grid(row=row, column=1, sticky="e", padx=10)
+
+        def on_change(v, key=key, val=val):
+            v = round(float(v) / step) * step
+            self.cfg[key] = v
+            val.config(text=f"{v:g}")
+            self.save()
+
+        s = ttk.Scale(parent, from_=lo, to=hi, orient="horizontal", length=300, command=on_change)
+        s.set(self.cfg[key])
+        s.grid(row=row + 1, column=0, columnspan=2, padx=10)
+
+    def _refresh_labels(self):
+        r = self.cfg["roi"]
+        self.roi_lbl.config(
+            text=f"พื้นที่: {r['width']}x{r['height']} @ ({r['left']},{r['top']})" if r
+            else "พื้นที่: ยังไม่ได้เลือก")
+        if self.own_template is not None:
+            h, w = self.own_template.shape[:2]
+            self.tpl_lbl.config(text=f"ไอคอนปลา: รูปของคุณ ({w}x{h})")
+        else:
+            self.tpl_lbl.config(text="ไอคอนปลา: รูปเริ่มต้น")
+
+    def save(self):
+        try:
+            json.dump(self.cfg, open(CONFIG, "w", encoding="utf-8"))
+        except Exception:
+            pass
+
+    # ---------- เลือกพื้นที่
+    def select_roi(self):
+        self.enabled = False
+        self.root.withdraw()
+        self.root.after(300, self._do_select)
+
+    def _do_select(self):
+        with mss.mss() as s:
+            mon = s.monitors[1]
+            shot = s.grab(mon)
+        img = Image.frombytes("RGB", shot.size, shot.rgb)
+
+        top = tk.Toplevel(self.root)
+        top.attributes("-fullscreen", True)
+        top.attributes("-topmost", True)
+        top.update_idletasks()
+        sw, sh = top.winfo_screenwidth(), top.winfo_screenheight()
+        scale_x, scale_y = img.width / sw, img.height / sh
+        photo = ImageTk.PhotoImage(img.resize((sw, sh)))
+
+        cv = tk.Canvas(top, width=sw, height=sh, highlightthickness=0, cursor="cross")
+        cv.pack()
+        cv.create_image(0, 0, image=photo, anchor="nw")
+        cv.create_text(sw // 2, 30, fill="yellow", font=("Segoe UI", 16, "bold"),
+                       text="ลากกรอบเฉพาะ 'ด้านในหลอด' ให้เห็นปลาตลอดช่วง (อย่าให้ติดขอบทอง)   Esc = ยกเลิก")
+        cv.image = photo
+        state = {"x": 0, "y": 0, "rect": None}
+
+        def press(e):
+            state["x"], state["y"] = e.x, e.y
+            state["rect"] = cv.create_rectangle(e.x, e.y, e.x, e.y, outline="red", width=2)
+
+        def drag(e):
+            cv.coords(state["rect"], state["x"], state["y"], e.x, e.y)
+
+        def release(e):
+            x0, x1 = sorted((state["x"], e.x))
+            y0, y1 = sorted((state["y"], e.y))
+            top.destroy()
+            if x1 - x0 > 5 and y1 - y0 > 20:
+                self.cfg["roi"] = {
+                    "left": int(mon["left"] + x0 * scale_x), "top": int(mon["top"] + y0 * scale_y),
+                    "width": int((x1 - x0) * scale_x), "height": int((y1 - y0) * scale_y)}
+                self.save()
+                self._refresh_labels()
+                self.tracker.scale = None
+                self.status = "เลือกพื้นที่แล้ว (ถ้าจับปลาไม่ติด กด 'เก็บรูปไอคอนปลา')"
+            self.root.deiconify()
+
+        def cancel(_e=None):
+            top.destroy()
+            self.root.deiconify()
+
+        cv.bind("<ButtonPress-1>", press)
+        cv.bind("<B1-Motion>", drag)
+        cv.bind("<ButtonRelease-1>", release)
+        top.bind("<Escape>", cancel)
+        top.focus_force()
+
+    # ---------- เก็บรูปไอคอนปลา
+    def capture_template(self):
+        if not self.cfg["roi"]:
+            self.status = "เลือกพื้นที่หลอดก่อน แล้วเปิดมินิเกมให้เห็นปลา"
+            return
+        self.enabled = False
+        self.root.withdraw()
+        self.root.after(400, self._do_capture)
+
+    def _do_capture(self):
+        with mss.mss() as s:
+            frame = np.array(s.grab(self.cfg["roi"]))[:, :, :3].copy()
+        top = tk.Toplevel(self.root)
+        top.attributes("-topmost", True)
+        top.title("คลิกที่ตัวปลา")
+        sh = top.winfo_screenheight()
+        k = max(1, min(8, (sh - 160) // frame.shape[0]))
+        big = cv2.resize(frame, None, fx=k, fy=k, interpolation=cv2.INTER_NEAREST)
+        photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(big, cv2.COLOR_BGR2RGB)))
+        lbl = ttk.Label(top, text="คลิกที่ 'ตัวปลา' 1 ครั้ง (Esc = ยกเลิก)", font=("Segoe UI", 10, "bold"))
+        lbl.pack(padx=10, pady=6)
+        cv = tk.Canvas(top, width=max(big.shape[1], 330), height=big.shape[0], highlightthickness=0, cursor="cross")
+        cv.pack()
+        cv.create_image(0, 0, image=photo, anchor="nw")
+        cv.image = photo
+
+        def finish():
+            top.destroy()
+            self.root.deiconify()
+
+        def on_click(e):
+            crop = extract_fish(frame, int(e.x / k), int(e.y / k))
+            if crop is None:
+                lbl.config(text="คลิกไม่โดนตัวปลา ลองใหม่ (คลิกตรงตัวสีส้ม)")
+                return
+            try:
+                ok, buf = cv2.imencode(".png", crop)
+                open(TEMPLATE_PATH, "wb").write(buf.tobytes())
+            except Exception:
+                pass
+            self.own_template = crop
+            self.tracker = FishTracker(crop)
+            self._refresh_labels()
+            self.status = f"เก็บรูปปลาแล้ว ({crop.shape[1]}x{crop.shape[0]})"
+            finish()
+
+        cv.bind("<ButtonPress-1>", on_click)
+        top.bind("<Escape>", lambda e: finish())
+        top.protocol("WM_DELETE_WINDOW", finish)
+        top.focus_force()
+
+    def reset_template(self):
+        self.own_template = None
+        try:
+            if os.path.exists(TEMPLATE_PATH):
+                os.remove(TEMPLATE_PATH)
+        except Exception:
+            pass
+        self.tracker = FishTracker(load_default_template())
+        self._refresh_labels()
+        self.status = "ใช้รูปปลาเริ่มต้น"
+
+    # ---------- ควบคุม
+    def toggle(self):
+        if not self.cfg["roi"]:
+            self.status = "ยังไม่ได้เลือกพื้นที่"
+            return
+        self.enabled = not self.enabled
+
+    def force_stop(self):
+        self.enabled = False
+
+    def _hold(self, state):
+        if state and not self.holding:
+            pydirectinput.keyDown("space")
+        elif not state and self.holding:
+            pydirectinput.keyUp("space")
+        self.holding = state
+
+    def _worker(self):
+        hist = collections.deque()
+        last_fish_y, last_fish_t = None, 0.0
+        was_enabled = False
+        loops, fps_t, prev_vis = 0, time.perf_counter(), 0.0
+        with mss.mss() as sct:
+            while self.alive:
+                t0 = time.perf_counter()
+                roi = self.cfg["roi"]
+                hz = max(10, self.cfg["hz"])
+
+                if not roi or not (self.enabled or self.preview_on):
+                    self._hold(False)
+                    time.sleep(0.05)
+                    continue
+
+                if self.enabled != was_enabled:
+                    self._hold(False)
+                    hist.clear()
+                    was_enabled = self.enabled
+
+                try:
+                    frame = np.ascontiguousarray(np.array(sct.grab(roi))[:, :, :3])
+                except Exception as e:
+                    self.status = f"จับภาพไม่ได้: {e}"
+                    time.sleep(0.2)
+                    continue
+
+                now = time.perf_counter()
+                fish = self.tracker.find(frame, now)
+                bar = detect_bar(frame, fish)
+                fh = frame.shape[0]
+
+                if self.enabled:
+                    fish_y = None
+                    if fish:
+                        fish_y = fish[1] + fish[3] / 2
+                        last_fish_y, last_fish_t = fish_y, now
+                    elif bar and last_fish_y is not None and now - last_fish_t < 0.6:
+                        # ปลาหายชั่วคราว (มักอยู่สุดขอบ) -> ถือว่าอยู่ขอบฝั่งที่เห็นล่าสุด
+                        fish_y = 0 if last_fish_y < fh / 2 else fh
+
+                    if fish_y is not None and bar:
+                        bar_c = bar[1] + bar[3] / 2
+                        hist.append((now, bar_c))
+                        while hist and now - hist[0][0] > 0.06:
+                            hist.popleft()
+                        vel = 0.0
+                        if len(hist) >= 2 and hist[-1][0] - hist[0][0] >= 0.02:
+                            vel = (hist[-1][1] - hist[0][1]) / (hist[-1][0] - hist[0][0])
+
+                        # ตำแหน่งแถบที่คาดว่าจะเป็นในอีก look ms; ปลาอยู่สูงกว่า (y น้อยกว่า) -> กด Space
+                        u = (bar_c + vel * self.cfg["look"] / 1000.0) - fish_y
+                        dz = self.cfg["deadzone"]
+                        if u > dz:
+                            self._hold(True)
+                        elif u < -dz:
+                            self._hold(False)
+                        self.status = (f"ทำงาน | ปลา {fish_y:.0f}  แถบ {bar_c:.0f} | "
+                                       f"{'กด' if self.holding else 'ปล่อย'} | {self.fps} รอบ/วิ")
+                    else:
+                        self._hold(False)
+                        hist.clear()
+                        if bar and not fish:
+                            self.status = "ทำงาน | เจอแถบแต่ไม่เจอไอคอนปลา -> กด 'เก็บรูปไอคอนปลา'"
+                        else:
+                            self.status = f"ทำงาน | รอมินิเกม | {self.fps} รอบ/วิ"
+                else:
+                    self._hold(False)
+                    self.status = f"หยุดอยู่ | {self.fps} รอบ/วิ"
+
+                if self.preview_on and now - prev_vis > 0.08:   # วาดตัวอย่าง ~12 ครั้ง/วิ พอ
+                    prev_vis = now
+                    vis = frame.copy()
+                    if fish:
+                        x, y, w, h = [int(v) for v in fish[:4]]
+                        cv2.rectangle(vis, (x, y), (x + w, y + h), (0, 0, 255), 1)
+                    if bar:
+                        x, y, w, h = bar
+                        cv2.rectangle(vis, (x, y), (x + w, y + h), (255, 255, 0), 1)
+                    self.latest = vis
+
+                loops += 1
+                if now - fps_t >= 1.0:
+                    self.fps = int(loops / (now - fps_t))
+                    loops, fps_t = 0, now
+
+                precise_sleep(1.0 / hz - (time.perf_counter() - t0))
+        self._hold(False)
+
+    # ---------- อัปเดตหน้าจอ
+    def _poll(self):
+        self.start_btn.config(text="■ หยุด (F6)" if self.enabled else "▶ เริ่ม (F6)")
+        self.status_lbl.config(text=self.status)
+        if self.preview_on and self.latest is not None:
+            vis = self.latest
+            h, w = vis.shape[:2]
+            s = min(300 / w, 360 / h)
+            vis = cv2.resize(vis, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_NEAREST)
+            img = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)))
+            self.preview.config(image=img)
+            self.preview.image = img
+        elif not self.preview_on:
+            self.preview.config(image="")
+        self.root.after(80, self._poll)
+
+    def on_close(self):
+        self.enabled = False
+        self.alive = False
+        time.sleep(0.1)
+        try:
+            pydirectinput.keyUp("space")
+            keyboard.unhook_all()
+            ctypes.windll.winmm.timeEndPeriod(1)
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
